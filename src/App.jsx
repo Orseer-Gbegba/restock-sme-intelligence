@@ -92,7 +92,11 @@ export default function App() {
     const out=[]
     if (Number(p.stock)<=Number(p.reorder)) out.push({ type:'stock', severity:'high', product:p, title:`${p.name} is at or below reorder level`, detail:`${p.stock} ${p.unit} left · reorder point ${p.reorder}` })
     if (p.expiry && new Date(p.expiry+'T23:59:59') <= new Date(Date.now()+30*86400000)) out.push({ type:'expiry', severity:'medium', product:p, title:`${p.name} is nearing expiry`, detail:`Expiry date: ${new Date(p.expiry).toLocaleDateString()}` })
-    if (Number(p.sold30||0) <= 3 && Number(p.stock)>Number(p.reorder)*2) out.push({ type:'slow', severity:'low', product:p, title:`${p.name} may be slow-moving`, detail:`${p.stock} in stock · ${p.sold30||0} sold in the last 30 days` })
+    // Avoid judging newly added products before there is enough observation time.
+    // Legacy starter products without created_at retain their supplied sold30 signal.
+    const trackedDays = p.created_at ? Math.floor((Date.now() - new Date(p.created_at).getTime()) / 86400000) : 30
+    const hasEnoughHistory = Number.isFinite(trackedDays) && trackedDays >= 14
+    if (hasEnoughHistory && Number(p.sold30||0) <= 3 && Number(p.stock)>Number(p.reorder)*2) out.push({ type:'slow', severity:'low', product:p, title:`${p.name} may be slow-moving`, detail:`Tracked for ${trackedDays} days · ${p.stock} in stock · ${p.sold30||0} sold in the last 30 days` })
     return out
   }), [products])
 
@@ -109,13 +113,42 @@ export default function App() {
   }
 
   async function addProduct(form) {
-    const p = { sku:form.sku || `SKU-${Date.now().toString().slice(-5)}`, name:form.name.trim(), category:form.category||'General', unit:form.unit||'unit', cost:Number(form.cost), price:Number(form.price), stock:Number(form.stock), reorder:Number(form.reorder), expiry:form.expiry||null, sold30:0 }
+    const p = { sku:form.sku || `SKU-${Date.now().toString().slice(-5)}`, name:form.name.trim(), category:form.category||'General', unit:form.unit||'unit', cost:Number(form.cost), price:Number(form.price), stock:Number(form.stock), reorder:Number(form.reorder), expiry:form.expiry||null, sold30:0, created_at:new Date().toISOString() }
     if (supabase && session?.user) {
       const { data, error } = await supabase.from('products').insert({ ...p, user_id:session.user.id }).select().single()
       if (error) return notify('Product was not saved: '+error.message)
       setProducts(old=>[dbProduct(data),...old]); notify('Product added and synced.')
     } else {
       setProducts(old=>[{...p,id:uid(),created_at:new Date().toISOString()},...old]); notify('Product added to this demo workspace.')
+    }
+    setModal(null)
+  }
+
+  async function updateProduct(form) {
+    const productId = modal?.product?.id
+    if (!productId) return notify('Could not identify the product to update.')
+    const changes = {
+      sku: form.sku?.trim() || `SKU-${Date.now().toString().slice(-5)}`,
+      name: form.name.trim(),
+      category: form.category || 'General',
+      unit: form.unit || 'unit',
+      cost: Number(form.cost),
+      price: Number(form.price),
+      stock: Number(form.stock),
+      reorder: Number(form.reorder),
+      expiry: form.expiry || null
+    }
+    if (!changes.name || [changes.cost, changes.price, changes.stock, changes.reorder].some(v => !Number.isFinite(v) || v < 0)) {
+      return notify('Please check the product name, prices and stock values.')
+    }
+    if (supabase && session?.user) {
+      const { data, error } = await supabase.from('products').update(changes).eq('id', productId).select().single()
+      if (error) return notify('Product was not updated: ' + error.message)
+      setProducts(old => old.map(p => p.id === productId ? dbProduct(data) : p))
+      notify('Product updated and synced to Supabase.')
+    } else {
+      setProducts(old => old.map(p => p.id === productId ? { ...p, ...changes } : p))
+      notify('Product updated in this demo workspace.')
     }
     setModal(null)
   }
@@ -185,7 +218,7 @@ export default function App() {
       </div>
       {toast&&<div className="toast"><CheckCircle2 size={17}/>{toast}</div>}
     </main>
-    {modal&&<Modal modal={modal} session={session} products={products} business={business} setBusiness={setBusiness} close={()=>setModal(null)} addProduct={addProduct} addSale={addSale} addPurchase={addPurchase} addExpense={addExpense}/>}
+    {modal&&<Modal modal={modal} session={session} products={products} business={business} setBusiness={setBusiness} close={()=>setModal(null)} addProduct={addProduct} addSale={addSale} addPurchase={addPurchase} addExpense={addExpense} updateProduct={updateProduct}/>}
   </div>
 }
 
@@ -252,7 +285,7 @@ function Overview({business,totals,products,sales,alerts,chartData,setPage,setMo
 function Inventory({products,query,setQuery,setModal,setProducts}) {
   return <><PageHeading eyebrow="PRODUCT MANAGEMENT" title="Inventory" subtitle="Manage your products, stock levels, prices and expiry dates." action={<Button onClick={()=>setModal({type:'product'})}><Plus size={17}/> Add product</Button>}/>
     <div className="toolbar"><div className="search-box"><Search size={17}/><input placeholder="Search product, SKU or category..." value={query} onChange={e=>setQuery(e.target.value)}/></div><span className="results-count">{products.length} products</span></div>
-    <section className="panel table-panel"><div className="table-scroll"><table><thead><tr><th>PRODUCT</th><th>CATEGORY</th><th>UNIT COST</th><th>SELLING PRICE</th><th>AVAILABLE STOCK</th><th>REORDER LEVEL</th><th>EXPIRY</th><th></th></tr></thead><tbody>{products.map(p=><tr key={p.id}><td><div className="product-cell"><div className="product-thumb">{p.name.slice(0,1)}</div><div><b>{p.name}</b><small>{p.sku}</small></div></div></td><td>{p.category}</td><td>{money(p.cost||p.unit_cost)}</td><td>{money(p.price)}</td><td><b>{p.stock}</b> <small>{p.unit}</small></td><td>{p.reorder}</td><td>{p.expiry?new Date(p.expiry+'T00:00:00').toLocaleDateString():'—'}</td><td><span className="muted" title="Record a purchase to increase stock">—</span></td></tr>)}</tbody></table>{products.length===0&&<div className="empty-state">No matching products. Try another search or add a product.</div>}</div></section>
+    <section className="panel table-panel"><div className="table-scroll"><table><thead><tr><th>PRODUCT</th><th>CATEGORY</th><th>UNIT COST</th><th>SELLING PRICE</th><th>AVAILABLE STOCK</th><th>REORDER LEVEL</th><th>EXPIRY</th><th></th></tr></thead><tbody>{products.map(p=><tr key={p.id}><td><div className="product-cell"><div className="product-thumb">{p.name.slice(0,1)}</div><div><b>{p.name}</b><small>{p.sku}</small></div></div></td><td>{p.category}</td><td>{money(p.cost||p.unit_cost)}</td><td>{money(p.price)}</td><td><b>{p.stock}</b> <small>{p.unit}</small></td><td>{p.reorder}</td><td>{p.expiry?new Date(p.expiry+'T00:00:00').toLocaleDateString():'—'}</td><td><button className="table-action" onClick={()=>setModal({type:'editProduct',product:p})} aria-label={`Edit ${p.name}`} title="Edit product">Edit</button></td></tr>)}</tbody></table>{products.length===0&&<div className="empty-state">No matching products. Try another search or add a product.</div>}</div></section>
     <div className="footnote">Stock adjustment shortcut: use the +1 control to add one unit. Full purchase records should be entered under Purchases.</div>
   </>
 }
@@ -269,7 +302,7 @@ function Ledger({title,subtitle,rows,kind,setModal}) {
 
 function Insights({alerts,products,totals}) {
   const tied=products.reduce((a,p)=>a+(Number(p.stock)||0)*(Number(p.cost)||0),0)
-  const slow=products.filter(p=>Number(p.sold30||0)<=3&&Number(p.stock)>Number(p.reorder)*2)
+  const slow=products.filter(p=>{const trackedDays=p.created_at?Math.floor((Date.now()-new Date(p.created_at).getTime())/86400000):30;return Number.isFinite(trackedDays)&&trackedDays>=14&&Number(p.sold30||0)<=3&&Number(p.stock)>Number(p.reorder)*2})
   const expiry=products.filter(p=>p.expiry&&new Date(p.expiry+'T23:59:59')<=new Date(Date.now()+30*86400000))
   const recs=alerts.map(a=>({title:a.title,body:a.type==='stock'?`Consider replenishing ${a.product.name}. Suggested minimum order to reach 2× reorder level: ${Math.max(0,2*Number(a.product.reorder)-Number(a.product.stock))} ${a.product.unit}.`:a.type==='expiry'?'Prioritise selling, redistributing or reviewing this stock before its expiry date.':'Review demand and consider reducing future orders to avoid tying up working capital.'}))
   return <><PageHeading eyebrow="DECISION SUPPORT" title="Smart insights" subtitle="Practical, explainable signals to help reduce waste and improve working-capital decisions."/>
@@ -280,14 +313,15 @@ function Insights({alerts,products,totals}) {
   </>
 }
 
-function Modal({modal,session,products,business,setBusiness,close,addProduct,addSale,addPurchase,addExpense}) {
-  const [form,setForm]=useState({category:'General',unit:'unit',quantity:1,unit_price:'',unit_cost:'',amount:'',...business})
+function Modal({modal,session,products,business,setBusiness,close,addProduct,addSale,addPurchase,addExpense,updateProduct}) {
+  const editingProduct = modal.type === 'editProduct' ? modal.product : null
+  const [form,setForm]=useState({category:'General',unit:'unit',quantity:1,unit_price:'',unit_cost:'',amount:'',...(modal.type==='business' ? business : {}),...(editingProduct ? {...editingProduct, cost:editingProduct.cost??editingProduct.unit_cost, price:editingProduct.price??editingProduct.selling_price} : {})})
   const change=e=>setForm(f=>({...f,[e.target.name]:e.target.value}))
-  const submit=async e=>{e.preventDefault();if(modal.type==='product')addProduct(form);if(modal.type==='sale')addSale(form);if(modal.type==='purchase')addPurchase(form);if(modal.type==='expense')addExpense(form);if(modal.type==='business'){const next={name:form.name,owner:form.owner,sector:form.sector,location:form.location};if(supabase&&session?.user){const {error}=await supabase.from('business_profiles').upsert({user_id:session.user.id,business_name:next.name,owner_name:next.owner,sector:next.sector,location:next.location});if(error){alert('Business profile was not saved: '+error.message);return}}setBusiness(next);close()}}
-  const title={product:'Add a product',sale:'Record a sale',purchase:'Record a purchase',expense:'Add an expense',business:'Business settings'}[modal.type]
+  const submit=async e=>{e.preventDefault();if(modal.type==='product')await addProduct(form);if(modal.type==='editProduct')await updateProduct(form);if(modal.type==='sale')await addSale(form);if(modal.type==='purchase')await addPurchase(form);if(modal.type==='expense')await addExpense(form);if(modal.type==='business'){const next={name:form.name,owner:form.owner,sector:form.sector,location:form.location};if(supabase&&session?.user){const {error}=await supabase.from('business_profiles').upsert({user_id:session.user.id,business_name:next.name,owner_name:next.owner,sector:next.sector,location:next.location});if(error){alert('Business profile was not saved: '+error.message);return}}setBusiness(next);close()}}
+  const title={product:'Add a product',editProduct:'Edit product',sale:'Record a sale',purchase:'Record a purchase',expense:'Add an expense',business:'Business settings'}[modal.type]
   const selected=products.find(p=>p.id===form.product_id)
   return <div className="modal-backdrop" onMouseDown={e=>e.target===e.currentTarget&&close()}><div className="modal"><div className="modal-head"><div><span className="eyebrow">RESTOCK WORKSPACE</span><h2>{title}</h2></div><button className="icon-btn" onClick={close}><X/></button></div><form onSubmit={submit}>
-    {modal.type==='product'&&<><Field label="Product name" name="name" value={form.name||''} onChange={change} required/><div className="form-grid"><Field label="SKU" name="sku" value={form.sku||''} onChange={change}/><Field label="Category" name="category" value={form.category} onChange={change}/><Field label="Unit" name="unit" value={form.unit} onChange={change}/><Field label="Unit cost (₦)" name="cost" type="number" value={form.cost||''} onChange={change} required/><Field label="Selling price (₦)" name="price" type="number" value={form.price||''} onChange={change} required/><Field label="Current stock" name="stock" type="number" value={form.stock??''} onChange={change} required/><Field label="Reorder level" name="reorder" type="number" value={form.reorder??''} onChange={change} required/><Field label="Expiry date (optional)" name="expiry" type="date" value={form.expiry||''} onChange={change}/></div></>}
+    {(modal.type==='product'||modal.type==='editProduct')&&<><Field label="Product name" name="name" value={form.name||''} onChange={change} required/><div className="form-grid"><Field label="SKU" name="sku" value={form.sku||''} onChange={change}/><Field label="Category" name="category" value={form.category} onChange={change}/><Field label="Unit" name="unit" value={form.unit} onChange={change}/><Field label="Unit cost (₦)" name="cost" type="number" value={form.cost||''} onChange={change} required/><Field label="Selling price (₦)" name="price" type="number" value={form.price||''} onChange={change} required/><Field label="Current stock" name="stock" type="number" value={form.stock??''} onChange={change} required/><Field label="Reorder level" name="reorder" type="number" value={form.reorder??''} onChange={change} required/><Field label="Expiry date (optional)" name="expiry" type="date" value={form.expiry||''} onChange={change}/></div></>}
     {(modal.type==='sale'||modal.type==='purchase')&&<><label className="field"><span>Product</span><select name="product_id" value={form.product_id||''} onChange={e=>{const p=products.find(x=>x.id===e.target.value);setForm(f=>({...f,product_id:e.target.value,unit_price:p?.price||'',unit_cost:p?.cost||''}))}} required><option value="">Select product</option>{products.map(p=><option value={p.id} key={p.id}>{p.name} · {p.stock} in stock</option>)}</select></label>{selected&&<div className="inline-hint">Available: {selected.stock} {selected.unit} · {modal.type==='sale'?`Selling price: ${money(selected.price)}`:`Unit cost: ${money(selected.cost)}`}</div>}<div className="form-grid"><Field label="Quantity" name="quantity" type="number" min="1" value={form.quantity} onChange={change} required/>{modal.type==='sale'?<Field label="Unit selling price (₦)" name="unit_price" type="number" value={form.unit_price} onChange={change} required/>:<><Field label="Unit cost (₦)" name="unit_cost" type="number" value={form.unit_cost} onChange={change} required/><Field label="Supplier" name="supplier" value={form.supplier||''} onChange={change}/></>}</div></>}
     {modal.type==='expense'&&<><div className="form-grid"><label className="field"><span>Category</span><select name="category" value={form.category||'Transport'} onChange={change}>{['Rent','Transport','Electricity','Staff','Packaging','Marketing','Repairs','Other'].map(x=><option key={x}>{x}</option>)}</select></label><Field label="Amount (₦)" name="amount" type="number" value={form.amount} onChange={change} required/></div><Field label="Description" name="description" value={form.description||''} onChange={change} required/></>}
     {modal.type==='business'&&<><Field label="Business name" name="name" value={form.name||''} onChange={change} required/><div className="form-grid"><Field label="Owner name" name="owner" value={form.owner||''} onChange={change}/><Field label="Sector" name="sector" value={form.sector||''} onChange={change}/><Field label="Location" name="location" value={form.location||''} onChange={change}/></div></>}
